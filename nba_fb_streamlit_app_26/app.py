@@ -114,8 +114,9 @@ def board(cats, pool_size, updated, code):  # code: model/espn version, so a pus
     pre_start = pre_start.reindex(pre.id).fillna(0)  # preseason role: starter or bench, worth 4 games
     # an injured starter keeps his spot here: he returns to it (past seasons: 'starting now' = his first game back)
     held = d["depth"][d["depth"].id.isin(out_now) & (d["depth"].slot == 0)].id
-    promo = model.promotion(games, today, pd.concat([starter_now, pd.Series(1.0, index=held.unique())]),
-                            model.IN_SEASON["tau_m"], pre_start)
+    # one entry per player: he can be listed by NBA.com and the depth chart / held starters (e.g. after a trade)
+    starter_now = pd.concat([starter_now, pd.Series(1.0, index=held.unique())]).groupby(level=0).max()
+    promo = model.promotion(games, today, starter_now, model.IN_SEASON["tau_m"], pre_start)
     # rest of season: role kept or lost (ROLE_ROS); next 2 weeks: the fresh-change extra on top (OPP_MIN_PER_START)
     proj = model.with_role(proj.set_index("id"), promo, model.ROLE_ROS).reset_index()
     proj["opp_min"] = (proj.id.map(promo).fillna(0) * model.OPP_MIN_PER_START).where(~proj.id.isin(out_now), 0)
