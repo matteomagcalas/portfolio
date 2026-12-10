@@ -723,7 +723,8 @@ with tab_team:
             box = g[g.day == (day - pd.to_datetime(d["schedule"].date).min()).days + 1]
             yl = yahoo_day(my_team, day) if synced else None
             # who you had that day per Yahoo (dropped players still count for the days they started)
-            box = box[box.id.isin(yl)].assign(Slot=box.id.map(yl)) if yl else box[box.id.isin(team.index)].assign(Slot="?")
+            # lambda: map the filtered rows (an empty frame given the full day's Series would take its rows, all NaN)
+            box = box[box.id.isin(yl)].assign(Slot=lambda b: b.id.map(yl)) if yl else box[box.id.isin(team.index)].assign(Slot="?")
             if box.empty:
                 st.info(f"None of your players played on {day:%A}.")
             else:
@@ -733,8 +734,8 @@ with tab_team:
                 tot = box[started][["FGM", "FGA", "FTM", "FTA", "MPG", *stat_cols]].sum()
                 rows = pd.concat([box, pd.DataFrame([{**tot, "MIN": tot.MPG, "Slot": "", "Player": "Total (starters)"}])],
                                  ignore_index=True)
-                made = rows[["FGM", "FGA", "FTM", "FTA"]].fillna(0).astype(int).astype(str)  # blank stat = 0
-                rows = rows.assign(**{"FG": made.FGM + "-" + made.FGA, "FT": made.FTM + "-" + made.FTA,
+                rows = rows.assign(**{"FG": rows.FGM.astype(int).astype(str) + "-" + rows.FGA.astype(int).astype(str),
+                                      "FT": rows.FTM.astype(int).astype(str) + "-" + rows.FTA.astype(int).astype(str),
                                       "FG%": rows.FGM / rows.FGA.where(rows.FGA > 0), "FT%": rows.FTM / rows.FTA.where(rows.FTA > 0)})
                 bench = list(~started) + [False]
                 st.caption(f"{day:%A}: box scores. Gray = on your bench that day, so it didn't count; the total is your "

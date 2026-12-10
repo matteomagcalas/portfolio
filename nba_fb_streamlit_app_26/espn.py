@@ -70,9 +70,8 @@ def games(season):
     if not f.exists():
         _game_rows(_players(season), season).to_csv(f, index=False)
     # explicit dtypes: before opening night the file is just a header, which pandas would read as text
-    # ESPN sometimes sends a stat as null (e.g. a just-finished game): a blank box-score stat is a 0
     return pd.read_csv(f, dtype={"id": "int64", "day": "int64", "team_id": "int64",
-                                 **{n: "float64" for n in STAT.values() if n != "GP"}}).fillna(0)
+                                 **{n: "float64" for n in STAT.values() if n != "GP"}})
 
 
 YAHOO = ("https://pub-api-rw.fantasysports.yahoo.com/fantasy/v2/game/nba/players;sort=DA_AP;start={};count=50;"
