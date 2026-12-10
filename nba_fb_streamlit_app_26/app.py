@@ -733,8 +733,8 @@ with tab_team:
                 tot = box[started][["FGM", "FGA", "FTM", "FTA", "MPG", *stat_cols]].sum()
                 rows = pd.concat([box, pd.DataFrame([{**tot, "MIN": tot.MPG, "Slot": "", "Player": "Total (starters)"}])],
                                  ignore_index=True)
-                rows = rows.assign(**{"FG": rows.FGM.astype(int).astype(str) + "-" + rows.FGA.astype(int).astype(str),
-                                      "FT": rows.FTM.astype(int).astype(str) + "-" + rows.FTA.astype(int).astype(str),
+                made = rows[["FGM", "FGA", "FTM", "FTA"]].fillna(0).astype(int).astype(str)  # blank stat = 0
+                rows = rows.assign(**{"FG": made.FGM + "-" + made.FGA, "FT": made.FTM + "-" + made.FTA,
                                       "FG%": rows.FGM / rows.FGA.where(rows.FGA > 0), "FT%": rows.FTM / rows.FTA.where(rows.FTA > 0)})
                 bench = list(~started) + [False]
                 st.caption(f"{day:%A}: box scores. Gray = on your bench that day, so it didn't count; the total is your "
