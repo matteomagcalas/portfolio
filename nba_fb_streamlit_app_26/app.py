@@ -40,6 +40,7 @@ def data(code):  # code: espn.py/model.py version, so a push never serves data l
 
 
 WEEK = None  # the league's current matchup week (start, end) from Yahoo's scoreboard, set once the league syncs
+DVP = "Season"  # defense-vs-position window (model.DVP_WINDOWS), picked in the sidebar
 
 
 def this_week():
@@ -57,18 +58,35 @@ def week_board(cats, pool_size, updated, code):
     """This fantasy week's category TOTALS per player: box scores so far + expected remaining games x per-game
     projection (with the starting-lineup minutes boost), valued like the season board but on the totals."""
     d = data(code)
-    v = board(cats, pool_size, updated, code).reset_index()
-    boost = ((v.MPG + v.opp_min) / v.MPG).where(v.MPG > 0, 1)
-    per = v.assign(**{c: v[c] * boost for c in model.COUNT}, MPG=v.MPG + v.opp_min)
+    per = base_per_game(board(cats, pool_size, updated, code))
     start, end = this_week()
     wk = model.week(per, d["games"], d["schedule"], d["injuries"], d["players"], start, end,
-                    pd.to_datetime(d["schedule"].date).min())
+                    pd.to_datetime(d["schedule"].date).min(), dvp_table(DVP, updated, code)[0])
     # value on totals: GP 82 = no availability scaling (it's already in the totals); pool picked by total minutes
     tot = wk.assign(GP=82.0, MPG=wk.MPG.fillna(0) * wk.GP).reset_index(names="id")
     val = model.value(tot, list(cats), pool_size).set_index("id")
     out = wk.join(val[[f"z_{c}" for c in cats] + ["value"]])
     out["Rank"] = out.value.rank(ascending=False, method="first").astype(int)
     return out
+
+
+@st.cache_data(show_spinner="Rating defenses by position...")
+def dvp_table(window, updated, code):
+    """Defense vs. position for `window`, refit on every refresh: (multipliers by (opp_id, pos), shrink per stat,
+    next-game error cut per stat in the season replay)."""
+    d = data(code)
+    g = model.dvp_games(d["games"], d["schedule"], d["players"])
+    k, gain = model.fit_dvp(g, season_day(d), model.DVP_WINDOWS[window])
+    return model.dvp(g, season_day(d), model.DVP_WINDOWS[window], k), k, gain
+
+
+def base_per_game(v):
+    """Per-game projection before the rest-of-season schedule adjustment, with this week's role boost: each game's
+    own matchup is applied on top of this."""
+    per = v.reset_index()
+    boost = ((per.MPG + per.opp_min) / per.MPG).where(per.MPG > 0, 1)
+    per = per.assign(**{c: per[c] / per[f"sos_{c}"] * boost for c in model.COUNT}, MPG=per.MPG + per.opp_min)
+    return per.assign(**{"FG%": per.FGM / per.FGA, "FT%": per.FTM / per.FTA})
 
 
 def season_day(d):
@@ -120,6 +138,13 @@ def board(cats, pool_size, updated, code):  # code: model/espn version, so a pus
     # rest of season: role kept or lost (ROLE_ROS); next 2 weeks: the fresh-change extra on top (OPP_MIN_PER_START)
     proj = model.with_role(proj.set_index("id"), promo, model.ROLE_ROS).reset_index()
     proj["opp_min"] = (proj.id.map(promo).fillna(0) * model.OPP_MIN_PER_START).where(~proj.id.isin(out_now), 0)
+    # rest of season: the average matchup over his remaining schedule (sos_ columns, kept so weekly views can undo it
+    # and apply each game's own matchup instead)
+    now = pd.Timestamp.now(tz="America/New_York").tz_localize(None).normalize()
+    sos = model.sos(proj.id, d["schedule"], d["players"], dvp_table(DVP, updated, code)[0], now)
+    proj[model.COUNT] = proj[model.COUNT] * sos.to_numpy()
+    proj[[f"sos_{c}" for c in model.COUNT]] = sos.to_numpy()
+    proj["FG%"], proj["FT%"] = proj.FGM / proj.FGA, proj.FTM / proj.FTA
     v = model.value(proj, list(cats), pool_size)
     inj = d["injuries"].drop_duplicates("id").set_index("id")
     v = v.merge(d["players"], on="id", how="left")
@@ -165,6 +190,15 @@ def shade(x):
     if pd.isna(x) or x == 0:
         return ""
     return f"background-color: rgba({'34,160,80' if x > 0 else '220,60,60'},{min(abs(x), 1) * 0.75:.2f})"
+
+
+def matchup_shade(r, stat):
+    """Soft green/red for a projection the matchup moved by ratio r (1.15 = 15% up): green = better for you, so
+    fewer turnovers is green. Full color at a 15% swing, kept light."""
+    if pd.isna(r):
+        return ""
+    x = (r - 1) / 0.15 * (-1 if stat == "TO" else 1)
+    return shade(max(-1.0, min(1.0, x)) * 0.5)
 
 
 def board_style(df, z, cats):
@@ -218,11 +252,11 @@ def daily_starts(roster_ids, gl, pgv, pos):
     ponytail: greedy per day, can misplace a dual-eligible player; an assignment solver if it matters."""
     started = []
     narrow = sorted(SLOTS, key=lambda sl: len(SLOT_OK.get(sl, {sl})))
-    by_day = gl if isinstance(gl, dict) else by_date(gl)  # {date: ids with a game}; prebuilt when called in a loop
-    for date, ids in sorted(by_day.items()):
-        ids = [i for i in ids if i in roster_ids]
+    by_day = gl if isinstance(gl, dict) else by_date(gl)  # {date: {id: that game's value}}; prebuilt in loops
+    for date, vals in sorted(by_day.items()):
+        ids = [i for i in vals if i in roster_ids]
         open_slots = list(narrow)
-        for i in sorted(ids, key=lambda i: -pgv.get(i, 0)):
+        for i in sorted(ids, key=lambda i: -vals.get(i, pgv.get(i, 0))):
             slot = next((sl for sl in open_slots if fits(pos.get(i), sl)), None)
             if slot is not None:
                 open_slots.remove(slot)
@@ -259,27 +293,32 @@ def yahoo_lineups(league_id, team_ids, dates, code):
 
 
 def by_date(gl):
-    """(id, date) game rows -> {date: [ids playing that day]}."""
-    return {dt: list(g.id) for dt, g in gl.groupby("date")}
+    """(id, date, val) game rows -> {date: {id: value of his game that day}}."""
+    return {dt: dict(zip(g.id, g.val)) for dt, g in gl.groupby("date")}
 
 
 def started_value(roster_ids, gl, pgv, pos):
-    """Expected value of the games a roster would actually start the rest of the week."""
-    return sum(pgv.get(i, 0) for i, _, _ in daily_starts(roster_ids, gl, pgv, pos)) * model.P_PLAY
+    """Expected value of the games a roster would actually start the rest of the week (each game vs. its opponent)."""
+    by_day = gl if isinstance(gl, dict) else by_date(gl)
+    return sum(by_day[dt][i] for i, dt, _ in daily_starts(roster_ids, by_day, pgv, pos)) * model.P_PLAY
 
 
 @st.cache_data(show_spinner=False)
 def week_plan_inputs(cats, pool_size, updated, code):
-    """Per-game projection with this week's role boost, its per-game value over replacement (never negative), and
-    every player's remaining healthy games this week by date."""
+    """Per-game projection with this week's role boost (before any matchup), its per-game value over replacement
+    (never negative), and every player's remaining healthy games this week by date: one row per game with that
+    game's matchup-adjusted line (COUNT, FG%, FT%), the multipliers used (m_ columns) and its value (val)."""
     d, v = data(code), board(cats, pool_size, updated, code)
-    per = v.reset_index()
-    boost = ((per.MPG + per.opp_min) / per.MPG).where(per.MPG > 0, 1)
-    per = per.assign(**{c: per[c] * boost for c in model.COUNT}, MPG=per.MPG + per.opp_min, GP=82.0)
+    per = base_per_game(v).assign(GP=82.0)
     pgv = model.value(per, list(cats), pool_size).set_index("id").value.reindex(v.index).fillna(0)
     ws, we = this_week()
     gl = model.week_games(v.index, d["games"], d["schedule"], d["injuries"], d["players"], ws, we,
                           pd.to_datetime(d["schedule"].date).min())
+    mult = model.matchup(gl, d["schedule"], d["players"], dvp_table(DVP, updated, code)[0])
+    line = per.set_index("id").reindex(gl.id)[model.COUNT].fillna(0).to_numpy() * mult.to_numpy()
+    gl = gl.assign(**dict(zip(model.COUNT, line.T)), **{f"m_{c}": mult[c].to_numpy() for c in model.COUNT})
+    gl["FG%"], gl["FT%"] = gl.FGM / gl.FGA, gl.FTM / gl.FTA
+    gl["val"] = model.game_value(per, gl, list(cats), pool_size).to_numpy() if len(gl) else 0.0
     return per.set_index("id"), pgv, gl
 
 
@@ -300,15 +339,15 @@ def matchup_plan(my_ids, opp_ids, fa_ids, banked, banked_opp, cats, today, updat
     per, pgv, gl = week_plan_inputs(cats, pool_size, updated, code)
     v = board(cats, pool_size, updated, code)
     pgv, pos = pgv.to_dict(), v.pos.to_dict()
-    vec = {i: r for i, r in zip(per.index, per[model.COUNT].fillna(0).to_numpy())}
+    vec = {(i, dt): r for i, dt, r in zip(gl.id, gl.date, gl[model.COUNT].to_numpy())}  # each game's own line
     zero = np.zeros(len(model.COUNT))
     gl = gl[gl.date >= today]
     days = by_date(gl)
     banked, banked_opp = dict(banked), dict(banked_opp)
 
     def odds(starts, opp_starts):
-        return model.week_odds(banked, [vec.get(i, zero) for i, _, _ in starts],
-                               banked_opp, [vec.get(i, zero) for i, _, _ in opp_starts], list(cats),
+        return model.week_odds(banked, [vec.get((i, dt), zero) for i, dt, _ in starts],
+                               banked_opp, [vec.get((i, dt), zero) for i, dt, _ in opp_starts], list(cats),
                                [i for i, _, _ in starts], [i for i, _, _ in opp_starts],
                                (this_week()[1] - pd.Timestamp(today)).days + 1)
 
@@ -362,7 +401,7 @@ def stream_planner(v, team, il, cats, teams, roster, max_adds, moves, my_name):
                            help="Rest-of-season value lost by a swap (dropped player's value minus the add's). "
                                 "0 = only swaps that don't cost you anything long term")
     left_adds = max(cap - used, 0)
-    _, pgv, gl = week_plan_inputs(tuple(cats), int(teams * roster), (d["key"], WEEK), CODE)
+    _, pgv, gl = week_plan_inputs(tuple(cats), int(teams * roster), (d["key"], WEEK, DVP), CODE)
     pgv, pos = pgv.to_dict(), v.pos.to_dict()
     games_left = gl.groupby("id").size()
     roster_ids = set(team.index) - il
@@ -436,8 +475,20 @@ with st.sidebar:
     teams = st.number_input("Teams", 4, 30, rosters.team_id.nunique() if rosters is not None and len(rosters) else 10)
     roster = st.number_input("Roster spots per team", 5, 20, 13)
     cats = st.multiselect("Categories (remove one to punt it)", model.CATS[fmt], default=model.CATS[fmt])
-    st.divider()
+    DVP = st.segmented_control("Defense vs. position", list(model.DVP_WINDOWS), default=DVP, key="dvp",
+                               help="Which of each defense's games rate it against each position (its last 7, 15 or "
+                                    "30 games, or the whole season). Every projected game is scaled by how his "
+                                    "opponent has defended his position, shrunk toward average as much as this "
+                                    "season's games say it predicts.") or DVP
     d = data(CODE)
+    _, dvp_k, dvp_gain = dvp_table(DVP, (d["key"], WEEK, DVP), CODE)
+    if (dvp_k < model.DVP_K[-1]).any():
+        g_ = (dvp_gain[["PTS", "REB", "AST", "STL", "BLK", "3PM", "TO"]] * 100).round(1)
+        st.caption("Matchups on. Replaying this season's games, they cut the error on the next game's box score by "
+                   + ", ".join(f"{c} {x:.1f}%" for c, x in g_.items() if x > 0) + " (refit after every refresh).")
+    else:
+        st.caption("Matchups off: not enough games yet to tell good defenses from luck.")
+    st.divider()
     st.caption(f"ESPN data updated {pd.Timestamp(d['updated']).tz_convert('America/New_York'):%b %d, %I:%M %p} ET. "
                "Refreshes itself about every 6 hours.")
     if st.button("Refresh now"):
@@ -449,7 +500,7 @@ if not cats:
     st.warning("Pick at least one category.")
     st.stop()
 
-v = board(tuple(cats), int(teams * roster), (d["key"], WEEK), CODE)
+v = board(tuple(cats), int(teams * roster), (d["key"], WEEK, DVP), CODE)
 
 # Draft state lives in the URL, so a page refresh or bookmark keeps your picks.
 qp = st.query_params
@@ -516,6 +567,47 @@ def toggle_star(key):
 def star_col(key):
     return st.column_config.ButtonColumn("", width=40, type="tertiary", on_click=toggle_star, args=(key,), key=key,
                                          help="Star a player to bookmark them in the Starred tab")
+
+
+def open_week(key):
+    """Button-column callback: remember the clicked player; his week opens in a dialog on this rerun."""
+    st.session_state.week_of = st.session_state[f"{key}_ids"][st.session_state[key]["row"]]
+
+
+def name_col(key):
+    return st.column_config.ButtonColumn("name", type="tertiary", alignment="left", on_click=open_week, args=(key,),
+                                         key=key, help="Click a player for his games this week, each vs. its opponent")
+
+
+@st.dialog("This week, game by game", width="large")
+def week_games_dialog(pid):
+    per, pgv, gl = week_plan_inputs(tuple(cats), int(teams * roster), (d["key"], WEEK, DVP), CODE)
+    sched = d["schedule"].assign(date=pd.to_datetime(d["schedule"].date))
+    opp = sched.drop_duplicates(["team_id", "date"]).set_index(["team_id", "date"]).opp
+    opener, (ws, we) = sched.date.min(), this_week()
+    st.markdown(f"**{v.name[pid]}** · {v.team[pid]} · {v.pos[pid]}")
+    g = d["games"]
+    played = g[(g.id == pid) & (g.day >= (ws - opener).days + 1) & (g.day <= (we - opener).days + 1)]
+    played = played.assign(date=opener + pd.to_timedelta(played.day - 1, unit="D"), Status="Final")
+    left = gl[gl.id == pid].assign(Status="Projected")
+    rows = pd.concat([played, left], ignore_index=True).sort_values("date")
+    if rows.empty:
+        st.info("No games left for him this week (or he's ruled out for them).")
+        return
+    stat_cols = ["PTS", "REB", "AST", "STL", "BLK", "3PM", "TO"]
+    rows["FG%"], rows["FT%"] = rows.FGM / rows.FGA.where(rows.FGA > 0), rows.FTM / rows.FTA.where(rows.FTA > 0)
+    rows["Day"] = rows.date.map(lambda x: f"{x:%a %m/%d}")
+    rows["Opponent"] = [opp.get((t, dt), "") for t, dt in zip(rows.team_id.fillna(v.team_id[pid]).astype(int), rows.date)]
+    base = per.loc[pid]
+    sty = (rows[["Day", "Opponent", "Status", *stat_cols, "FG%", "FT%"]].style
+           .apply(lambda col: [matchup_shade(x / base[col.name] if s == "Projected" and base[col.name] else None, col.name)
+                               for x, s in zip(col, rows.Status)], subset=stat_cols + ["FG%", "FT%"])
+           .format({**{c: "{:.1f}" for c in stat_cols}, "FG%": "{:.1%}", "FT%": "{:.1%}"}, na_rep=""))
+    st.dataframe(sty, hide_index=True)
+    st.caption(f"Final = box score. Projected = his usual line ({base.PTS:.1f} pts, {base.REB:.1f} reb, {base.AST:.1f} ast "
+               f"per game) adjusted for how that opponent has defended his position ({DVP.lower()} games): green = "
+               "a better game than usual (fewer turnovers counts as green), red = worse. Weekly totals count each "
+               f"projected game as {model.P_PLAY:.0%} of a game.")
 NBA_TEAMS = sorted(v.team.dropna().unique())
 
 STAT_COLS = ["GP", "MPG", "PTS", "REB", "AST", "STL", "BLK", "3PM", "FG%", "FT%", "TO"]
@@ -580,7 +672,7 @@ weekly = st.segmented_control(
          "injuries are reported and players move into or out of the starting lineup.") == "This week (totals)"
 vv = v
 if weekly:
-    wk = week_board(tuple(cats), int(teams * roster), (d["key"], WEEK), CODE)
+    wk = week_board(tuple(cats), int(teams * roster), (d["key"], WEEK, DVP), CODE)
     vv = v.copy()
     wcols = [*model.COUNT, "FG%", "FT%", "MPG", "GP", "g_played", "g_left", *[f"z_{c}" for c in cats], "value", "Rank"]
     vv[wcols] = wk[wcols].reindex(vv.index)
@@ -632,9 +724,10 @@ with tab_draft:
              *STAT_COLS, "Injury", "Tonight"])
     # The key follows the rows shown (not the picks), so a tick keeps the same editor and your scroll spot,
     # and edits never replay onto different rows after a filter change.
-    st.session_state.star_draft_ids = list(view.index[:400])
+    st.session_state.star_draft_ids = st.session_state.name_draft_ids = list(view.index[:400])
     edited = st.data_editor(styled(view[cols].head(400), vv, cats), hide_index=True,
-                            height=650, column_config={**FMT, "Star": star_col("star_draft")}, disabled=[c for c in cols if c not in (("Star",) if synced else ("Star", "Mine", "Taken"))],
+                            height=650, column_config={**FMT, "Star": star_col("star_draft"),
+                                                       **({"name": name_col("name_draft")} if weekly else {})}, disabled=[c for c in cols if c not in (("Star",) if synced else ("Star", "Mine", "Taken"))],
                             key=f"ed-{hash((tuple(view.index[:400]), st.session_state.get('resets', 0)))}")
     if nba_teams and len(view):
         rows = []
@@ -666,9 +759,10 @@ with tab_star:
             if st.button("Yes, clear", type="primary"):
                 del st.query_params["star"]
                 st.rerun()
-        st.session_state.star_tab_ids = list(fav.index)
+        st.session_state.star_tab_ids = st.session_state.name_star_ids = list(fav.index)
         st.dataframe(styled(fav[[c for c in cols if c not in ("Mine", "Taken")]], vv, cats),
-                     hide_index=True, column_config={**FMT, "Star": star_col("star_tab")})
+                     hide_index=True, column_config={**FMT, "Star": star_col("star_tab"),
+                                                     **({"name": name_col("name_star")} if weekly else {})})
 
 with tab_team:
     team = vv[vv.Mine]
@@ -685,17 +779,18 @@ with tab_team:
         tcols = (["Rank", "Photo", "name", "Logo", "team", "pos", "value", "g_played", "g_left", "MPG",
                   *[c for c in STAT_COLS if c not in ("GP", "MPG")], "Injury", "Tonight"] if weekly else
                  ["Rank", "PosRank", "Photo", "name", "Logo", "team", "pos", "value", *STAT_COLS, "Injury", "Tonight"])
+        st.session_state.name_team_ids = list(team.sort_values("Rank").index)
         st.dataframe(styled(team.sort_values("Rank")[tcols], vv, cats),
-                     hide_index=True, column_config=FMT)
+                     hide_index=True, column_config={**FMT, **({"name": name_col("name_team")} if weekly else {})})
         if weekly:
             # box scores so far this week + the remaining games your daily lineups would start (IL slots don't score)
-            per, pgv, gl = week_plan_inputs(tuple(cats), int(teams * roster), (d["key"], WEEK), CODE)
+            per, pgv, gl = week_plan_inputs(tuple(cats), int(teams * roster), (d["key"], WEEK, DVP), CODE)
             active = set(team.index) - il
             starts = pd.DataFrame(daily_starts(active, gl, pgv.to_dict(), v.pos.to_dict()), columns=["id", "date", "slot"])
             g = d["games"]
             week_day1 = (this_week()[0] - pd.to_datetime(d["schedule"].date).min()).days + 1  # the week's first season day
             played = g[g.id.isin(active) & (g.day >= week_day1)]
-            tot = played[model.COUNT].sum() + per.loc[starts.id, model.COUNT].sum() * model.P_PLAY
+            tot = played[model.COUNT].sum() + starts.merge(gl, on=["id", "date"])[model.COUNT].sum() * model.P_PLAY
             row = {c: tot[c] for c in ["PTS", "REB", "AST", "STL", "BLK", "3PM", "TO"]}
             row["FG%"], row["FT%"] = tot.FGM / tot.FGA, tot.FTM / tot.FTA
             st.dataframe(pd.DataFrame([{"name": f"Team total: {len(played)} games played + {len(starts)} to start", **row}]),
@@ -706,7 +801,7 @@ with tab_team:
         team = v[v.Mine]
 
         team = v[v.Mine]
-        per, pgv, gl = week_plan_inputs(tuple(cats), int(teams * roster), (d["key"], WEEK), CODE)
+        per, pgv, gl = week_plan_inputs(tuple(cats), int(teams * roster), (d["key"], WEEK, DVP), CODE)
         ws, we = this_week()
         starts = pd.DataFrame(daily_starts(set(team.index) - il, gl, pgv.to_dict(), v.pos.to_dict()),
                               columns=["id", "date", "slot"])
@@ -748,6 +843,7 @@ with tab_team:
                              hide_index=True, height=35 * (len(rows) + 1) + 3)
         else:
             on = starts[starts.date == day]  # the app's recommended starters
+            line = gl[gl.date == day].set_index("id")  # each player's line for this game, vs. this opponent
             rec = set(on.id)
             playing = set(gl.id[(gl.date == day) & gl.id.isin(team.index)])
             team_plays = set(d["schedule"].team_id[pd.to_datetime(d["schedule"].date) == day])
@@ -793,13 +889,13 @@ with tab_team:
                             act, spare = (act - {y}) | {x}, [z for z in spare if z != y]
                             break
             rows = [{"Slot": sl, "Player": team.name.get(i, "(empty)") if i is not None else "(empty)",
-                     "Matchup": status(i) if i is not None else "",
-                     **{c: per.loc[i, c] if i in playing else None for c in stat_cols + shot_cols}} for sl, i in assigned]
+                     "Matchup": status(i) if i is not None else "", "_id": i,
+                     **{c: line.loc[i, c] if i in playing else None for c in stat_cols + shot_cols}} for sl, i in assigned]
             placed = {i for _, i in assigned}
             for i in team.sort_values("value", ascending=False).index:  # bench: whoever's left, playing first
                 if i not in placed:
-                    rows.append({"Slot": "IL" if i in il else "BN", "Player": team.name[i], "Matchup": status(i),
-                                 **{c: per.loc[i, c] if i in playing else None for c in stat_cols + shot_cols}})
+                    rows.append({"Slot": "IL" if i in il else "BN", "Player": team.name[i], "Matchup": status(i), "_id": i,
+                                 **{c: line.loc[i, c] if i in playing else None for c in stat_cols + shot_cols}})
             lineup = pd.DataFrame(rows)
             bn = lineup.Slot.isin(["BN", "IL"])
             rank = lambda t: t.map(lambda x: 3 if x == "IL" else 1 if x.startswith("OUT") else 2 if x == "" else 0)
@@ -817,7 +913,7 @@ with tab_team:
                      for _, r in lineup.iterrows()]
             # projected day total from the green rows (active spot + a game); bench and IL don't count
             ids_on = [i for (_, i) in assigned if i in playing and i not in il]
-            t = per.loc[ids_on, model.COUNT].sum()
+            t = line.loc[ids_on, model.COUNT].sum()
             lineup = pd.concat([lineup, pd.DataFrame([{
                 "Slot": "", "Player": "Total (starters)", "Matchup": "", **t[stat_cols + ["FGA", "FTA"]],
                 "FG%": t.FGM / t.FGA if t.FGA else None, "FT%": t.FTM / t.FTA if t.FTA else None}])], ignore_index=True)
@@ -829,9 +925,15 @@ with tab_team:
                                      "font-weight: bold" if r.Player == "Total (starters)" else ""] * len(r), axis=1)
                    .apply(lambda col: ["color: #999" if t == "IL" or t.startswith("OUT") else "" for t in col],
                           subset=["Matchup"])
+                   .apply(lambda col: [matchup_shade(line[col.name].get(i, None) / per[col.name].get(i, None)
+                                                     if i in playing else None, col.name) for i in lineup._id],
+                          subset=stat_cols + ["FG%", "FT%"])
                    .format({**{c: "{:.1f}" for c in stat_cols + ["FGA", "FTA"]}, "FG%": "{:.1%}", "FT%": "{:.1%}"},
                            na_rep=""))
-            st.dataframe(sty, hide_index=True, height=35 * (len(lineup) + 1) + 3)
+            st.dataframe(sty, hide_index=True, height=35 * (len(lineup) + 1) + 3,
+                         column_order=[c for c in lineup.columns if c != "_id"])
+            st.caption("Each game is projected against that night's opponent: green = the matchup lifts the projection "
+                       "(fewer turnovers counts as green), red = it lowers it. Stronger color = bigger swing.")
 
         stream_planner(v, team, il, cats, teams, roster, max_adds, moves, names.get(my_team) if synced else None)
 
@@ -854,7 +956,7 @@ with tab_match:
         wk_days = list(pd.date_range(today, this_week()[1]))
         base, p0, options, starts, opp_starts, p_rec = matchup_plan(
             active(my_team), active(int(me_row.opp_id)), tuple(v.index[~v.Mine & ~v.Taken]), bank(me_row), bank(opp_row),
-            tuple(cats), today, (d["key"], WEEK), CODE, int(teams * roster), give, v.value,
+            tuple(cats), today, (d["key"], WEEK, DVP), CODE, int(teams * roster), give, v.value,
             # you: what you've set in Yahoo; opponent: their best lineup every day (assume the worst for you)
             yahoo_active(my_team, wk_days), ())
         m1, m2, m3 = st.columns(3)
@@ -922,15 +1024,19 @@ with tab_match:
                        "he won't show up here.")
 
 with tab_waiver:
-    team = v[v.Mine]
+    team = vv[vv.Mine]  # This week: values on this week's matchup-adjusted totals
     if team.empty:
         st.info("Tick **Mine** on the Available Players tab first; pickups are compared against your roster.")
     else:
         worst = team.sort_values("value").iloc[0]
-        st.caption(f"Free agents ranked by value. Your lowest-value player is **{worst['name']}** ({worst.value:.2f}). "
+        st.caption(f"Free agents ranked by {'this week' if weekly else 'rest-of-season'} value. Your lowest-value player "
+                   f"is **{worst['name']}** ({worst.value:.2f}). "
                    "Upgrade = value gained by swapping that player out (green = better than him, red = worse). "
-                   "Category columns show the change per game.")
-        fa = v[~v.Mine & ~v.Taken].copy()
+                   + ("Category columns show the change in this week's totals, with each game projected against its "
+                      "opponent." if weekly else "Category columns show the change per game."))
+        fa = vv[~vv.Mine & ~vv.Taken].sort_values("value", ascending=False).copy()
+        if weekly:
+            fa = fa[fa.GP > 0]  # no games left this week = nothing to add
         # ruled out (today or longer, incl. season) = a roster spot that can't play: not a pickup. Day-to-day stays.
         out = fa.index.isin(d["injuries"].id[d["injuries"].status == "Out"])
         if out.any():
@@ -949,13 +1055,14 @@ with tab_waiver:
         if team_filter:
             fa = fa[fa.team.isin(team_filter)]
         num = ["Upgrade", "value", "opp_min", *[f"Δ{c}" for c in cats]]
+        st.session_state.name_fa_ids = list(fa.index[:show])
         st.dataframe(fa[["Photo", "name", "Logo", "team", "pos", "Upgrade", "value", *(["RankChg"] if in_season else []), "opp_min",
                          *[f"Δ{c}" for c in cats], "Injury", "Tonight"]].head(show).style
                      .apply(lambda col: col.map(injury_badge), subset=["Injury"])
                      .apply(lambda col: (col / 3).map(shade), subset=["Upgrade"])
                      .format("{:+.2f}", subset=[c for c in num if c != "value"]).format("{:.2f}", subset=["value"])
                      .format("{:+.0f}", subset=["RankChg"] if in_season else []),
-                     hide_index=True, column_config=FMT, height=600)
+                     hide_index=True, column_config={**FMT, **({"name": name_col("name_fa")} if weekly else {})}, height=600)
         # works from opening night: role = depth chart vs. preseason role until games pile up
         st.subheader("Minutes opening up: next 2 weeks")
         st.caption("Free agents moving into the starting lineup (NBA.com lineups for teams playing tonight, else the ESPN depth chart; injured players skipped) who mostly came "
@@ -998,3 +1105,6 @@ with tab_waiver:
                 st.markdown("**Trades**")
                 st.dataframe(trades[["Time", "name", "from", "to"]].rename(columns={"name": "Player", "from": "From", "to": "To"}),
                              hide_index=True)
+
+if weekly and "week_of" in st.session_state:  # a player name was clicked in a This week table
+    week_games_dialog(st.session_state.pop("week_of"))

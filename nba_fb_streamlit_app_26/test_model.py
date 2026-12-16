@@ -72,4 +72,13 @@ lead = {"FTM": 30, "FTA": 36}
 early = model.week_odds(lead, gm, {"FTM": 24, "FTA": 36}, gm, cats9, days_left=6)[0].p_win["FT%"]
 late = model.week_odds(lead, gm, {"FTM": 24, "FTA": 36}, gm, cats9, days_left=2)[0].p_win["FT%"]
 assert 0.5 < early < late, (early, late)
+# defense vs. position: team 2 gives up 50% more points to PGs than they usually score; more shrink = closer to 1
+dg = pd.DataFrame([{"id": p, "day": day, "team_id": 9, "opp_id": float(o), "pos": "PG", "MPG": 30.0,
+                    **{c: 1.0 for c in model.COUNT}, "PTS": 30.0 if o == 2 else 20.0}
+                   for day in range(1, 41) for p, o in ((1, 1 + day % 2), (3, 2 - day % 2))])
+loose, tight = model.dvp(dg, 41, None, {c: 1 for c in model.COUNT}), model.dvp(dg, 41, None, {c: 100 for c in model.COUNT})
+assert loose.PTS[(2.0, "PG")] > tight.PTS[(2.0, "PG")] > 1 > tight.PTS[(1.0, "PG")], (loose.PTS, tight.PTS)
+assert abs(loose.REB[(2.0, "PG")] - 1) < 1e-9  # nothing unusual in rebounds
+k, gain = model.fit_dvp(dg, 41, None)
+assert k.PTS < model.DVP_K[-1] and gain.PTS > 0, (k.PTS, gain.PTS)  # a real, steady effect is kept
 print("ok")

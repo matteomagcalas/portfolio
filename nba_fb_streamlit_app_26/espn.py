@@ -253,7 +253,8 @@ def refresh(force=False):
             them = next((c for c in g["competitions"][0]["competitors"] if int(c["team"]["id"]) != tid), None)
             opp = YAHOO_ABBR.get(them["team"]["abbreviation"], them["team"]["abbreviation"]) if them else ""
             games.append({"team_id": tid, "date": f"{et:%Y-%m-%d}",  # matchup as Yahoo shows it: DAL home, @UTA away
-                          "opp": opp if us is None or us["homeAway"] == "home" else f"@{opp}"})
+                          "opp": opp if us is None or us["homeAway"] == "home" else f"@{opp}",
+                          "opp_id": int(them["team"]["id"]) if them else None})
     pd.DataFrame(games).to_csv(DATA / "schedule.csv", index=False)
     # this season's box scores so far, finished days only: a pull during a live game would bank a partial box score
     # as a full game (and drop that game from the week's remaining ones). A fantasy day ends at 3 am ET, as in stale().

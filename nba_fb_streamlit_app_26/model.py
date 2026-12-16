@@ -389,6 +389,95 @@ def week_games(ids, games, schedule, injuries, players, start, end, opener):
     return rows[["id", "date"]].reset_index(drop=True)
 
 
+# Defense vs. position, like FantasyPros' filters: each opponent's last N games (None = the whole season)
+DVP_WINDOWS = {"Last 7": 7, "Last 15": 15, "Last 30": 30, "Season": None}
+DVP_K = [1, 2, 4, 8, 16, 32, 64, 128, 256, 1e9]  # shrink candidates, in player-games of league average; 1e9 = no adjustment
+DVP_MIN = 100  # minutes this season before a player's own rates are a fair yardstick
+
+
+def dvp_games(games, schedule, players):
+    """Box scores with the opponent (opp_id) and the player's primary position (pos)."""
+    opener = pd.to_datetime(schedule.date).min()
+    s = schedule.assign(day=(pd.to_datetime(schedule.date) - opener).dt.days + 1).drop_duplicates(["team_id", "day"])
+    g = games.merge(s[["team_id", "day", "opp_id"]], on=["team_id", "day"])
+    g = g.assign(pos=g.id.map(_primary(players))).dropna(subset=["pos", "opp_id"])
+    return g.astype({"opp_id": float})
+
+
+def _primary(players):
+    pl = players.drop_duplicates("id").set_index("id")
+    return pl.primary.fillna(pl.pos.str.split("/").str[0])
+
+
+def matchup(rows, schedule, players, m):
+    """Per-game multipliers (COUNT columns) for (id, date) rows: the dvp table `m` for his opponent that night at his
+    primary position; 1 where there's no number (no opponent listed, or before the season has enough games)."""
+    pl = players.drop_duplicates("id").set_index("id")
+    s = schedule.assign(date=pd.to_datetime(schedule.date)).drop_duplicates(["team_id", "date"])
+    opp = s.set_index(["team_id", "date"]).opp_id.astype(float)
+    opp = opp.reindex(pd.MultiIndex.from_arrays([rows.id.map(pl.team_id), pd.to_datetime(rows.date)])).to_numpy()
+    out = m.reindex(pd.MultiIndex.from_arrays([opp, rows.id.map(_primary(players)).to_numpy()]))
+    return pd.DataFrame(out.to_numpy(), columns=COUNT, index=rows.index).fillna(1.0)
+
+
+def sos(ids, schedule, players, m, start):
+    """Strength of schedule: each player's average matchup multiplier over his team's games from `start` on."""
+    team = players.drop_duplicates("id").set_index("id").team_id.reindex(ids)
+    s = schedule[pd.to_datetime(schedule.date) >= start]
+    rows = pd.DataFrame({"id": ids, "team_id": team.values}).merge(s[["team_id", "date"]])
+    return matchup(rows, schedule, players, m).groupby(rows.id.to_numpy()).mean().reindex(ids).fillna(1.0)
+
+
+def _dvp_sums(g, before, n):
+    """Per (opp_id, pos): what players at that position put up (A) vs. what their own per-minute rates this season said
+    they would in the minutes they played (E), over the opponent's last n games before `before`; u = league-average E per
+    player-game at that position (the unit of shrinkage). Also returns the rates used."""
+    h = g[g.day < before]
+    tot = h.groupby("id")[COUNT + ["MPG"]].sum()
+    rate = tot[COUNT].div(tot.MPG, axis=0)[tot.MPG >= DVP_MIN]
+    h = h[h.id.isin(rate.index) & (h.MPG > 0)]
+    if n:
+        days = h[["opp_id", "day"]].drop_duplicates()
+        days = days[days.groupby("opp_id").day.rank(ascending=False) <= n]
+        h = h.merge(days, on=["opp_id", "day"])
+    E = pd.DataFrame(rate.loc[h.id].to_numpy() * h.MPG.to_numpy()[:, None], columns=COUNT)
+    key = pd.MultiIndex.from_arrays([h.opp_id.to_numpy(), h.pos.to_numpy()], names=["opp_id", "pos"])
+    E, A = E.set_axis(key).groupby(level=[0, 1]).sum(), h[COUNT].set_axis(key).groupby(level=[0, 1]).sum()
+    cnt = pd.Series(1, index=key).groupby(level=[0, 1]).sum()
+    u = E.groupby(level="pos").sum().div(cnt.groupby(level="pos").sum(), axis=0)
+    return A, E, u.reindex(E.index.get_level_values("pos")).set_axis(E.index), rate
+
+
+def dvp(g, before, n, k):
+    """Matchup multipliers per (opp_id, pos) and stat: allowed / expected, shrunk toward 1 by k[stat] player-games."""
+    A, E, u, _ = _dvp_sums(g, before, n)
+    k = pd.Series(k).reindex(COUNT)
+    return (A + u * k) / (E + u * k)
+
+
+def fit_dvp(g, today, n, start=15):
+    """Replay the season: each day from `start`, multipliers from the games before it predict that day's box scores
+    (each player's rates so far x the minutes he played). Picks, per stat, the shrink k with the smallest squared error.
+    Refit as games come in, so it trusts defenses more once their numbers prove predictive.
+    Returns (k per stat, error reduction vs. no adjustment per stat)."""
+    sse = pd.DataFrame(0.0, index=DVP_K, columns=COUNT)
+    for day in range(start, today):
+        test = g[g.day == day]
+        if test.empty:
+            continue
+        A, E, u, rate = _dvp_sums(g, day, n)
+        test = test[test.id.isin(rate.index)]
+        key = pd.MultiIndex.from_arrays([test.opp_id, test.pos])
+        base = rate.loc[test.id].to_numpy() * test.MPG.to_numpy()[:, None]
+        for k in DVP_K:
+            m = ((A + u.mul(k, axis=0)) / (E + u.mul(k, axis=0))).reindex(key).fillna(1).to_numpy()
+            sse.loc[k] += ((test[COUNT].to_numpy() - base * m) ** 2).sum(axis=0)
+    if not sse.to_numpy().any():  # too early in the season to test: no adjustment
+        return pd.Series(DVP_K[-1], index=COUNT), pd.Series(0.0, index=COUNT)
+    best = sse.idxmin()
+    return best, 1 - sse.min() / sse.loc[DVP_K[-1]]
+
+
 # Game-to-game spread of each stat, as variance / mean per game (pooled over players with 20+ games of 10+ minutes;
 # 2024-25 / 2025-26 gave the same numbers). Points swing ~3x a Poisson count; threes, steals, blocks, turnovers ~1x.
 VAR_RATIO = {"PTS": 3.0, "REB": 1.35, "AST": 1.25, "STL": 1.07, "BLK": 1.1, "3PM": 1.15, "TO": 1.02}
@@ -462,19 +551,22 @@ def week_odds(banked, games, banked_opp, games_opp, cats, ids=None, ids_opp=None
     return out, win + tie / 2
 
 
-def week(proj, games, schedule, injuries, players, start, end, opener):
+def week(proj, games, schedule, injuries, players, start, end, opener, m=None):
     """Projected category TOTALS for a fantasy week [start, end]: what each player already did this week plus,
     for each of his remaining healthy games (week_games), P_PLAY x his per-game projection (proj, which should
-    include any role boost). FG%/FT% from the summed makes and attempts."""
+    include any role boost) x that night's matchup multiplier (m: dvp table, None = no adjustment).
+    FG%/FT% from the summed makes and attempts."""
     day = lambda ts: (pd.Timestamp(ts) - opener).days + 1
     g = games.astype({"day": float})
     played = g[(g.day >= day(start)) & (g.day <= day(end))]
     p = proj.set_index("id") if "id" in proj else proj
     actual = played.groupby("id")[COUNT + ["MPG"]].sum().reindex(p.index).fillna(0)
-    left = week_games(p.index, games, schedule, injuries, players, start, end, opener).groupby("id").size()
-    left = left.reindex(p.index).fillna(0).astype(int)  # healthy games left: shown
+    rows = week_games(p.index, games, schedule, injuries, players, start, end, opener)
+    left = rows.groupby("id").size().reindex(p.index).fillna(0).astype(int)  # healthy games left: shown
     exp = left * P_PLAY  # expected games played: what the totals use
-    out = actual[COUNT].add(p[COUNT].fillna(0).mul(exp, axis=0))
+    mult = matchup(rows, schedule, players, m) if m is not None else pd.DataFrame(1.0, index=rows.index, columns=COUNT)
+    games_eff = mult.groupby(rows.id.to_numpy()).sum().reindex(p.index).fillna(0) * P_PLAY  # games x matchup
+    out = actual[COUNT].add(p[COUNT].fillna(0) * games_eff)
     out["g_played"] = played.groupby("id").size().reindex(p.index).fillna(0).astype(int)
     out["g_left"] = left
     out["GP"] = out.g_played + exp
@@ -515,6 +607,30 @@ def games_between(ids, injuries, schedule, players, start, end):
                       for t, r, o in zip(team, ret, out)], index=ids)
 
 
+def _z(df, pool, cats, weights=None):
+    """Category z-scores of each row of df against `pool`, and their weighted sum (value per game before replacement)."""
+    z = pd.DataFrame(index=df.index)
+    for c in cats:
+        if c in ("FG%", "FT%"):
+            m, a = ("FGM", "FGA") if c == "FG%" else ("FTM", "FTA")
+            pct = pool[m].sum() / pool[a].sum()
+            col, pcol = df[m] - pct * df[a], pool[m] - pct * pool[a]  # volume-weighted impact
+        else:
+            col, pcol = df[c], pool[c]
+        z[c] = (col - pcol.mean()) / pcol.std()
+    if "TO" in cats:
+        z["TO"] = -z["TO"]
+    return z, z.mul(pd.Series({c: (weights or CAT_WEIGHTS).get(c, 1.0) for c in cats})).sum(axis=1)
+
+
+def game_value(proj, lines, cats, pool_size):
+    """Value of single-game stat lines (e.g. one matchup-adjusted game), against the same pool and replacement level
+    value() uses for proj: softplus over replacement, like a full-health player's value."""
+    pool = value(proj, cats, pool_size).head(pool_size)  # value() returns players best first
+    _, pg = _z(pool, pool, cats)
+    return np.logaddexp(0, _z(lines, pool, cats)[1] - pg.min())
+
+
 def value(proj, cats, pool_size, weights=None, iterations=3):
     """Z-score value per game and per season, measured against the top `pool_size` players.
     weights: {category: multiplier} applied when summing z-scores (default CAT_WEIGHTS)."""
@@ -522,18 +638,7 @@ def value(proj, cats, pool_size, weights=None, iterations=3):
     score = df.MPG * df.GP  # initial pool guess: who plays the most
     for _ in range(iterations):
         pool = df.loc[score.nlargest(pool_size).index]
-        z = pd.DataFrame(index=df.index)
-        for c in cats:
-            if c in ("FG%", "FT%"):
-                m, a = ("FGM", "FGA") if c == "FG%" else ("FTM", "FTA")
-                pct = pool[m].sum() / pool[a].sum()
-                col, pcol = df[m] - pct * df[a], pool[m] - pct * pool[a]  # volume-weighted impact
-            else:
-                col, pcol = df[c], pool[c]
-            z[c] = (col - pcol.mean()) / pcol.std()
-        if "TO" in cats:
-            z["TO"] = -z["TO"]
-        per_game = z.mul(pd.Series({c: (weights or CAT_WEIGHTS).get(c, 1.0) for c in cats})).sum(axis=1)
+        z, per_game = _z(df, pool, cats, weights)
         replacement = per_game.loc[pool.index].min()
         # softplus per game, THEN times the share of games played: about equal to value over replacement for
         # good players, slides toward 0 (never below) under replacement, and always scales with availability,
