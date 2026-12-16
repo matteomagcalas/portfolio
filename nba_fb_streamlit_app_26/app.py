@@ -481,13 +481,6 @@ with st.sidebar:
                                     "opponent has defended his position, shrunk toward average as much as this "
                                     "season's games say it predicts.") or DVP
     d = data(CODE)
-    _, dvp_k, dvp_gain = dvp_table(DVP, (d["key"], WEEK, DVP), CODE)
-    if (dvp_k < model.DVP_K[-1]).any():
-        g_ = (dvp_gain[["PTS", "REB", "AST", "STL", "BLK", "3PM", "TO"]] * 100).round(1)
-        st.caption("Matchups on. Replaying this season's games, they cut the error on the next game's box score by "
-                   + ", ".join(f"{c} {x:.1f}%" for c, x in g_.items() if x > 0) + " (refit after every refresh).")
-    else:
-        st.caption("Matchups off: not enough games yet to tell good defenses from luck.")
     st.divider()
     st.caption(f"ESPN data updated {pd.Timestamp(d['updated']).tz_convert('America/New_York'):%b %d, %I:%M %p} ET. "
                "Refreshes itself about every 6 hours.")
@@ -602,12 +595,9 @@ def week_games_dialog(pid):
     sty = (rows[["Day", "Opponent", "Status", *stat_cols, "FG%", "FT%"]].style
            .apply(lambda col: [matchup_shade(x / base[col.name] if s == "Projected" and base[col.name] else None, col.name)
                                for x, s in zip(col, rows.Status)], subset=stat_cols + ["FG%", "FT%"])
-           .format({**{c: "{:.1f}" for c in stat_cols}, "FG%": "{:.1%}", "FT%": "{:.1%}"}, na_rep=""))
+           .format({**{c: "{:.1f}" for c in stat_cols}, "FG%": "{:.1%}", "FT%": "{:.1%}"}, na_rep="")
+           .format("{:.0f}", subset=(rows.index[rows.Status == "Final"], stat_cols)))  # played: whole numbers
     st.dataframe(sty, hide_index=True)
-    st.caption(f"Final = box score. Projected = his usual line ({base.PTS:.1f} pts, {base.REB:.1f} reb, {base.AST:.1f} ast "
-               f"per game) adjusted for how that opponent has defended his position ({DVP.lower()} games): green = "
-               "a better game than usual (fewer turnovers counts as green), red = worse. Weekly totals count each "
-               f"projected game as {model.P_PLAY:.0%} of a game.")
 NBA_TEAMS = sorted(v.team.dropna().unique())
 
 STAT_COLS = ["GP", "MPG", "PTS", "REB", "AST", "STL", "BLK", "3PM", "FG%", "FT%", "TO"]
