@@ -207,6 +207,30 @@ def matchup_shade(r, stat):
     return shade(max(-1.0, min(1.0, x)) * 0.5)
 
 
+def game_projection(rows):
+    """What the model projects for (id, date) games, past ones included: his per-game line x that night's matchup.
+    ponytail: today's projection, which already counts those games; snapshot projections daily if hindsight matters."""
+    per, _, _ = week_plan_inputs(tuple(cats), int(teams * roster), (d["key"], WEEK, DVP), CODE)
+    m = model.matchup(rows, d["schedule"], d["players"], dvp_table(DVP, (d["key"], WEEK, DVP), CODE)[0])
+    return pd.DataFrame(per.reindex(rows.id)[model.COUNT].to_numpy() * m.to_numpy(), columns=model.COUNT, index=rows.index)
+
+
+def result_styles(actual, proj, cols):
+    """Box score vs. projection: green = beat it, red = fell short (more turnovers = red), no color = about on it.
+    Measured in typical game-to-game swings (model.VAR_RATIO; makes on his attempts for FG%/FT%), full color at 2."""
+    out = pd.DataFrame("", index=actual.index, columns=cols)
+    for c in cols:
+        if c in ("FG%", "FT%"):
+            mk, at = model.PCT[c]
+            pct = proj[mk] / proj[at]
+            z = (actual[mk] - pct * actual[at]) / np.sqrt(actual[at] * pct * (1 - pct) * model.SHOT_VAR[c])
+        else:
+            z = (actual[c] - proj[c]) / np.sqrt(model.VAR_RATIO[c] * proj[c])
+        z = z.where(np.isfinite(z)) * (-1 if c == "TO" else 1)
+        out[c] = (z / 2).clip(-1, 1).map(lambda x: shade(x * 0.5))
+    return out
+
+
 def board_style(df, z, cats):
     """Rank: green when we rank a player ahead of ADP (a steal), red when behind.
     Category cells: the player's z-score vs the draftable pool, the same number that drives Value."""
@@ -598,9 +622,11 @@ def week_games_dialog(pid):
     rows["Day"] = rows.date.map(lambda x: f"{x:%a %m/%d}")
     rows["Opponent"] = [opp.get((t, dt), "") for t, dt in zip(rows.team_id.fillna(v.team_id[pid]).astype(int), rows.date)]
     base = per.loc[pid]
+    res = result_styles(rows, game_projection(rows[["id", "date"]]), stat_cols + ["FG%", "FT%"])  # played: vs. projection
     sty = (rows[["Day", "Opponent", "Status", *stat_cols, "FG%", "FT%"]].style
-           .apply(lambda col: [matchup_shade(x / base[col.name] if s == "Projected" and base[col.name] else None, col.name)
-                               for x, s in zip(col, rows.Status)], subset=stat_cols + ["FG%", "FT%"])
+           .apply(lambda col: [matchup_shade(x / base[col.name] if base[col.name] else None, col.name) if s == "Projected"
+                               else res.at[i, col.name] for i, x, s in zip(col.index, col, rows.Status)],
+                  subset=stat_cols + ["FG%", "FT%"])
            .format({**{c: "{:.1f}" for c in stat_cols}, "FG%": "{:.1%}", "FT%": "{:.1%}"}, na_rep="")
            .format("{:.0f}", subset=(rows.index[rows.Status == "Final"], stat_cols)))  # played: whole numbers
     st.dataframe(sty, hide_index=True)
@@ -829,12 +855,16 @@ with tab_team:
                                       "FT": rows.FTM.astype(int).astype(str) + "-" + rows.FTA.astype(int).astype(str),
                                       "FG%": rows.FGM / rows.FGA.where(rows.FGA > 0), "FT%": rows.FTM / rows.FTA.where(rows.FTA > 0)})
                 bench = list(~started) + [False]
-                st.caption(f"{day:%A}: box scores. Gray = on your bench that day, so it didn't count; the total is your "
-                           "starters only." if yl else f"{day:%A}: box scores (Yahoo lineup unavailable, so every game counts).")
+                st.caption((f"{day:%A}: box scores. Gray = on your bench that day, so it didn't count; the total is your "
+                            "starters only." if yl else f"{day:%A}: box scores (Yahoo lineup unavailable, so every game counts).")
+                           + " Green = beat his projection for that game, red = fell short, no color = about on it.")
+                res_cols = [*stat_cols, "FG%", "FT%"]
+                res = result_styles(rows, game_projection(rows.assign(date=day)), res_cols)
                 cols = ["Slot", "Player", "MIN", *stat_cols, "FG", "FG%", "FT", "FT%"]
                 st.dataframe(rows[cols].style
                              .apply(lambda r: ["color: #999; font-style: italic" if bench[r.name] else
                                                "font-weight: bold" if r.Player == "Total (starters)" else ""] * len(r), axis=1)
+                             .apply(lambda _: res, axis=None, subset=res_cols)
                              .format({**{c: "{:.0f}" for c in ["MIN", *stat_cols]}, "FG%": "{:.1%}", "FT%": "{:.1%}"}, na_rep=""),
                              hide_index=True, height=35 * (len(rows) + 1) + 3)
         else:
