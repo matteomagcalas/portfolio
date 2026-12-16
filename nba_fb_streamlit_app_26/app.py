@@ -43,12 +43,18 @@ WEEK = None  # the league's current matchup week (start, end) from Yahoo's score
 DVP = "Season"  # defense-vs-position window (model.DVP_WINDOWS), picked in the sidebar
 
 
+def fantasy_today():
+    """Today's date in fantasy terms (US Eastern): a day runs until 3 am, when espn.refresh() banks its box scores.
+    Before then last night's games are still today's, not missing from both the played and the remaining ones."""
+    return (pd.Timestamp.now(tz="America/New_York") - pd.Timedelta(hours=3)).tz_localize(None).normalize()
+
+
 def this_week():
     """Fantasy week: the league's current Yahoo matchup week when synced (week 1 starts on opening night, a Tuesday),
     else Monday-Sunday. US Eastern."""
     if WEEK:
         return WEEK
-    today = pd.Timestamp.now(tz="America/New_York").tz_localize(None).normalize()
+    today = fantasy_today()
     start = today - pd.Timedelta(days=today.weekday())
     return start, start + pd.Timedelta(days=6)
 
@@ -92,7 +98,7 @@ def base_per_game(v):
 def season_day(d):
     """ESPN scoring period for today: 1 = opening night (the schedule's first date)."""
     opener = pd.to_datetime(d["schedule"].date).min()
-    return (pd.Timestamp.now(tz="America/New_York").tz_localize(None).normalize() - opener).days + 1
+    return (fantasy_today() - opener).days + 1
 
 
 @st.cache_data(show_spinner=False)
@@ -104,7 +110,7 @@ def board(cats, pool_size, updated, code):  # code: model/espn version, so a pus
     pre, games = d["preseason"], d["games"]
     today = season_day(d)
     proj = model.in_season(pre.assign(health=pre.health / model.AVAIL_SCALE), games, today, **model.IN_SEASON)
-    proj["GP"] = proj.health * model._games_left(proj.id, d["injuries"], d["schedule"], d["players"], None).values
+    proj["GP"] = proj.health * model._games_left(proj.id, d["injuries"], d["schedule"], d["players"], fantasy_today()).values
     # Who's on the board: ESPN projects him, Yahoo leagues draft him, or he's on a roster with a real NBA sample
     # last season (30+ games, 500+ minutes). Keeps out 10-game G League call-ups, whose stints at 30 MPG
     # would otherwise project as full-season starters.
@@ -140,7 +146,7 @@ def board(cats, pool_size, updated, code):  # code: model/espn version, so a pus
     proj["opp_min"] = (proj.id.map(promo).fillna(0) * model.OPP_MIN_PER_START).where(~proj.id.isin(out_now), 0)
     # rest of season: the average matchup over his remaining schedule (sos_ columns, kept so weekly views can undo it
     # and apply each game's own matchup instead)
-    now = pd.Timestamp.now(tz="America/New_York").tz_localize(None).normalize()
+    now = fantasy_today()
     sos = model.sos(proj.id, d["schedule"], d["players"], dvp_table(DVP, updated, code)[0], now)
     proj[model.COUNT] = proj[model.COUNT] * sos.to_numpy()
     proj[[f"sos_{c}" for c in model.COUNT]] = sos.to_numpy()
@@ -513,7 +519,7 @@ if synced:  # Yahoo is the source of truth: rosters already include every waiver
         st.sidebar.caption("Not on the board (can't project): " + ", ".join(unmatched))
 ylineups = None  # your (and your opponent's) Yahoo lineups for the rest of the week: id, team_id, date, slot
 if synced:
-    _today = pd.Timestamp.now(tz="America/New_York").tz_localize(None).normalize()
+    _today = fantasy_today()
     _ws, _we = this_week()
     _teams = (my_team,)
     if scoreboard is not None and my_team in set(scoreboard.team_id):
@@ -796,7 +802,7 @@ with tab_team:
         starts = pd.DataFrame(daily_starts(set(team.index) - il, gl, pgv.to_dict(), v.pos.to_dict()),
                               columns=["id", "date", "slot"])
         st.subheader("Daily lineup")
-        today = pd.Timestamp.now(tz="America/New_York").tz_localize(None).normalize()
+        today = fantasy_today()
         week_days = {f"{ws + pd.Timedelta(days=k):%a %m/%d}": ws + pd.Timedelta(days=k) for k in range((we - ws).days + 1)}
         pick = st.segmented_control("Day", list(week_days), key="lineup_day",
                                     default=next((k for k, dt in week_days.items() if dt == today), list(week_days)[0]))
@@ -936,7 +942,7 @@ with tab_match:
         opp_name = names.get(int(me_row.opp_id), "Opponent")
         st.subheader(f"Week {me_row.week}: {names.get(my_team)} vs {opp_name}")
         active = lambda t: tuple(sorted(int(i) for i in rostered.id[(rostered.team_id == t) & ~rostered.slot.str.startswith("IL")]))
-        today = pd.Timestamp.now(tz="America/New_York").tz_localize(None).normalize()
+        today = fantasy_today()
         c1, c2 = st.columns(2)
         give = c1.number_input("Most season value you'll give up per add", 0.0, 5.0, 0.5, 0.1, key="match_give",
                                help="Adds that cost more rest-of-season value than this aren't suggested")
@@ -1058,7 +1064,7 @@ with tab_waiver:
         st.caption("Free agents moving into the starting lineup (NBA.com lineups for teams playing tonight, else the ESPN depth chart; injured players skipped) who mostly came "
                    "off the bench lately. Backtest: about 4.5 more minutes over the next 2 weeks than their recent games "
                    "suggest (about 2.4 of it lasts the rest of the season if he keeps the job). Valued over their games in the next 14 days; often short-term streamers.")
-        today = pd.Timestamp.now(tz="America/New_York").tz_localize(None).normalize()
+        today = fantasy_today()
         nxt = v[~v.Mine & ~v.Taken & (v.opp_min >= model.OPP_MIN_PER_START / 2) & (v.MPG > 0)].reset_index()  # at least half a start-share
         if nxt.empty:
             st.info("No free agent is moving into a starting lineup right now.")
