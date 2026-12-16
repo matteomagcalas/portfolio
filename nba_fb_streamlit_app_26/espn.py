@@ -3,6 +3,7 @@ injuries, rosters, schedules) is re-pulled when older than MAX_AGE_HOURS."""
 import hashlib
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
@@ -30,8 +31,9 @@ def _get(url, **kw):
             r = requests.get(url, timeout=60, **kw)
             r.raise_for_status()
             return r.json()
-        except requests.RequestException:
-            if attempt == 2:
+        except requests.RequestException as e:
+            # a 4xx (not found, not posted yet) won't fix itself: fail now instead of waiting through retries
+            if attempt == 2 or (e.response is not None and e.response.status_code < 500):
                 raise
             time.sleep(2)
 
@@ -174,8 +176,10 @@ def yahoo_lineups(league_id, team_ids, dates):
     game = _get(f"{base}?format=json", headers=h)["fantasy_content"]["league"][0]["league_key"].split(".")[0]
     keys = ",".join(f"{game}.l.{league_id}.t.{t}" for t in team_ids)
     rows = []
-    for dt in dates:
-        teams = _get(f"{base}/teams;team_keys={keys}/roster;date={dt}?format=json", headers=h)["fantasy_content"]["league"][1]["teams"]
+    with ThreadPoolExecutor(8) as pool:  # one request per date, all at once
+        days = pool.map(lambda dt: _get(f"{base}/teams;team_keys={keys}/roster;date={dt}?format=json", headers=h), dates)
+    for dt, r in zip(dates, days):
+        teams = r["fantasy_content"]["league"][1]["teams"]
         for k in range(teams["count"]):
             t = teams[str(k)]["team"]
             ps = t[1]["roster"]["0"]["players"]
@@ -207,7 +211,7 @@ def nba_lineups(date):
     try:
         r = _get(f"https://stats.nba.com/js/data/leaders/00_daily_lineups_{date:%Y%m%d}.json",
                  headers={"User-Agent": "Mozilla/5.0", "Referer": "https://www.nba.com/"})
-    except ValueError:  # not posted yet: the URL answers with a non-JSON page
+    except (ValueError, requests.HTTPError):  # not posted yet: the URL answers 404 or a non-JSON page
         r = {}
     rows = [{"key": _norm(p["playerName"]), "team": g[side]["teamAbbreviation"],
              "starter": bool(p.get("position")) and p.get("rosterStatus") == "Active", "status": p.get("lineupStatus", "")}

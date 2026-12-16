@@ -416,27 +416,17 @@ def matchup_plan(my_ids, opp_ids, fa_ids, banked, banked_opp, cats, today, updat
     return base, p0, pd.DataFrame(moves), starts, opp_starts, p_rec
 
 
-def stream_planner(v, team, il, cats, teams, roster, max_adds, moves, my_name):
-    """Swap expendable players for free agents whose games you'd actually START. Lineups are set daily, so an added
-    game only counts on a day you have an open slot he fits; a game on a night your 10 spots are full adds nothing.
-    Week gain = started value of the roster after the swap minus before (each game x P_PLAY). Games your dropped
-    player already played stay yours. Season change = rest-of-season value of the add minus the drop."""
-    st.subheader("Streaming: turn adds into started games")
-    ws, we = this_week()
-    used = adds_used(moves, my_name, ws)
-    c1, c2 = st.columns(2)
-    cap = c1.number_input("Adds per week (league setting)", 0, 50, max_adds if max_adds is not None else 4,
-                          help="Read from your Yahoo league when synced")
-    give = c2.number_input("Most season value you'll give up per swap", 0.0, 5.0, 0.5, 0.1,
-                           help="Rest-of-season value lost by a swap (dropped player's value minus the add's). "
-                                "0 = only swaps that don't cost you anything long term")
-    left_adds = max(cap - used, 0)
-    _, pgv, gl = week_plan_inputs(tuple(cats), int(teams * roster), (d["key"], WEEK, DVP), CODE)
+@st.cache_data(show_spinner=False)
+def plan_streams(roster_ids, fa_ids, left_adds, give, cats, pool_size, updated, code):
+    """Greedy swap plan for stream_planner, cached so a click elsewhere doesn't redo ~3,000 week simulations:
+    (suggested swaps in order, top 30 first-swap options, games left this week per player)."""
+    v = board(cats, pool_size, updated, code)
+    _, pgv, gl = week_plan_inputs(cats, pool_size, updated, code)
     pgv, pos = pgv.to_dict(), v.pos.to_dict()
     games_left = gl.groupby("id").size()
-    roster_ids = set(team.index) - il
+    roster_ids = set(roster_ids)
     gl = by_date(gl)  # built once for the loop below
-    fas = v[~v.Mine & ~v.Taken].index.intersection(games_left.index)
+    fas = pd.Index(fa_ids).intersection(games_left.index)
     fas = (pd.Series(pgv).reindex(fas) * games_left.reindex(fas)).nlargest(80).index  # the best weeks left
     options, plan, cur = pd.DataFrame(), [], set(roster_ids)
     for step in range(max(left_adds, 1)):  # greedy: best swap, apply it, re-plan the rest of the week
@@ -452,6 +442,26 @@ def stream_planner(v, team, il, cats, teams, roster, max_adds, moves, my_name):
         best = rows.iloc[0]
         plan.append(best)
         cur = (cur - {best["drop"]}) | {best["add"]}
+    return plan, options, games_left
+
+
+def stream_planner(v, team, il, cats, teams, roster, max_adds, moves, my_name):
+    """Swap expendable players for free agents whose games you'd actually START. Lineups are set daily, so an added
+    game only counts on a day you have an open slot he fits; a game on a night your 10 spots are full adds nothing.
+    Week gain = started value of the roster after the swap minus before (each game x P_PLAY). Games your dropped
+    player already played stay yours. Season change = rest-of-season value of the add minus the drop."""
+    st.subheader("Streaming: turn adds into started games")
+    ws, we = this_week()
+    used = adds_used(moves, my_name, ws)
+    c1, c2 = st.columns(2)
+    cap = c1.number_input("Adds per week (league setting)", 0, 50, max_adds if max_adds is not None else 4,
+                          help="Read from your Yahoo league when synced")
+    give = c2.number_input("Most season value you'll give up per swap", 0.0, 5.0, 0.5, 0.1,
+                           help="Rest-of-season value lost by a swap (dropped player's value minus the add's). "
+                                "0 = only swaps that don't cost you anything long term")
+    left_adds = max(cap - used, 0)
+    plan, options, games_left = plan_streams(tuple(sorted(set(team.index) - il)), tuple(v.index[~v.Mine & ~v.Taken]),
+                                             left_adds, give, tuple(cats), int(teams * roster), (d["key"], WEEK, DVP), CODE)
     st.caption(f"{used} of {cap} adds used this week ({ws:%b %d} - {we:%b %d}), {left_adds} left. Gains count only "
                f"games the player would start in your daily lineup, each as {model.P_PLAY:.0%} of a game. "
                "Re-check daily: after a streamer plays, he can be swapped again.")
